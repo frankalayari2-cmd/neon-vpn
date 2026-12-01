@@ -23,7 +23,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Recreate Clean Android Structure & Convert Icon
+      - name: Recreate Clean Android Structure, Icon & Native Libs Fix
         run: |
           rm -rf android
           flutter create --platforms=android --org com.neonvpn --project-name neon_vpn .
@@ -32,6 +32,7 @@ jobs:
 
           python3 - << 'EOF'
           import os
+          import re
           import shutil
           from PIL import Image
 
@@ -51,22 +52,48 @@ jobs:
                   resized = img.resize((size, size), Image.LANCZOS)
                   resized.save(f"{target_dir}/ic_launcher.png", format="PNG")
 
+          # اصلاح AndroidManifest برای مجوزها و استخراج هسته باینری V2Ray
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               content = f.read()
-          if "android.permission.INTERNET" not in content:
-              content = content.replace(
-                  "<application",
-                  '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application android:usesCleartextTraffic="true"'
-              )
+
+          perms = (
+              '<uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
+              '    <application android:usesCleartextTraffic="true" android:extractNativeLibs="true"'
+          )
+          if "extractNativeLibs" not in content:
+              content = content.replace("<application", perms, 1)
+
           with open(manifest_path, "w") as f:
               f.write(content)
 
+          # اصلاح build.gradle برای useLegacyPackaging و جلوگیری از حذف کلاس‌های libv2ray توسط R8
           gradle_path = "android/app/build.gradle"
           with open(gradle_path, "r") as f:
               g_content = f.read()
+
           g_content = g_content.replace("minSdk = flutter.minSdkVersion", "minSdk = 21")
           g_content = g_content.replace("minSdkVersion flutter.minSdkVersion", "minSdkVersion 21")
+
+          packaging_block = """android {
+              packagingOptions {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+          """
+          g_content = g_content.replace("android {", packaging_block, 1)
+
+          g_content = re.sub(
+              r'buildTypes\s*\{\s*release\s*\{',
+              'buildTypes {\n        release {\n            minifyEnabled false\n            shrinkResources false',
+              g_content,
+              count=1
+          )
+
           with open(gradle_path, "w") as f:
               f.write(g_content)
           EOF
