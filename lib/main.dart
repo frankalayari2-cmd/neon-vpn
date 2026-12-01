@@ -175,9 +175,11 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
   late final FlutterV2ray _flutterV2ray = FlutterV2ray(
     onStatusChanged: (status) {
-      setState(() {
-        _v2rayStatus = status;
-      });
+      if (mounted) {
+        setState(() {
+          _v2rayStatus = status;
+        });
+      }
     },
   );
 
@@ -185,7 +187,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
   bool _isConnected = false;
   bool _isConnecting = false;
   bool _isUpdatingServers = false;
-  bool _fragmentEnabled = true;
+  bool _fragmentEnabled = false;
   int _remainingSeconds = 1800;
   Timer? _usageTimer;
   Timer? _autoRefreshTimer;
@@ -197,7 +199,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
   bool _isFetchingIpInfo = false;
 
   final List<String> _bypassApps = [
-    "com.neonvpn.app",
+    "com.neonvpn.neon_vpn",
     "ir.divar",
     "cab.snapp.passenger",
     "ir.nasim",
@@ -233,8 +235,8 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
       _remainingSeconds = prefs.getInt('remaining_seconds_v3') ?? 1800;
-      _fragmentEnabled = prefs.getBool('fragment_enabled_v1') ?? true;
-      final savedAll = prefs.getStringList('auto_cf_servers_v9');
+      _fragmentEnabled = prefs.getBool('fragment_enabled_v2') ?? false;
+      final savedAll = prefs.getStringList('auto_cf_servers_v10');
       if (savedAll != null && savedAll.isNotEmpty) {
         _serverList = savedAll;
       }
@@ -251,7 +253,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     setState(() {
       _fragmentEnabled = !_fragmentEnabled;
     });
-    await prefs.setBool('fragment_enabled_v1', _fragmentEnabled);
+    await prefs.setBool('fragment_enabled_v2', _fragmentEnabled);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -300,17 +302,17 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     setState(() {
       _serverList = updatedList;
       _selectedServerIndex = 0;
-      _statusSubtext = "Added ${extracted.length} Emergency Node(s)";
+      _statusSubtext = "Added ${extracted.length} Node(s) - Tap Connect";
     });
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList('auto_cf_servers_v9', updatedList);
+    await prefs.setStringList('auto_cf_servers_v10', updatedList);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: const Color(0xFF00B4D8),
-          content: Text("✅ Imported ${extracted.length} emergency node(s) from clipboard!"),
+          content: Text("✅ Imported ${extracted.length} node(s) from clipboard!"),
         ),
       );
     }
@@ -324,7 +326,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
       _connectedLocation = "Locating Server...";
     });
 
-    await Future.delayed(const Duration(milliseconds: 1200));
+    await Future.delayed(const Duration(milliseconds: 1500));
 
     final List<String> geoApis = [
       "https://ipwho.is/",
@@ -366,10 +368,16 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
   String _extractHostFromConfig(String configUrl) {
     try {
+      if (configUrl.startsWith("vmess://")) {
+        final rawB64 = configUrl.substring(8).split('#').first.trim();
+        final decoded = utf8.decode(base64.decode(base64.normalize(rawB64)));
+        final Map<String, dynamic> obj = jsonDecode(decoded);
+        return (obj['add'] ?? "VMess Node").toString();
+      }
       final afterAt = configUrl.split('@').last;
       return afterAt.split(':').first;
     } catch (_) {
-      return "Protected IP";
+      return "Protected Node";
     }
   }
 
@@ -398,10 +406,12 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
           line.startsWith("vmess://") ||
           line.startsWith("ss://")) {
         try {
-          final String basePart = line.split('#').first.trim();
-          final String cleanLine = "$basePart#Server-${validConfigs.length + 1}";
-          FlutterV2ray.parseFromURL(cleanLine);
-          validConfigs.add(cleanLine);
+          // دستکاری نکردن لینک‌های vmess برای جلوگیری از خراب شدن Base64
+          final String candidate = line.startsWith("vmess://")
+              ? line.split('#').first.trim()
+              : "${line.split('#').first.trim()}#Node-${validConfigs.length + 1}";
+          FlutterV2ray.parseFromURL(candidate);
+          validConfigs.add(candidate);
         } catch (_) {}
       }
       if (validConfigs.length >= 40) break;
@@ -409,31 +419,27 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     return validConfigs;
   }
 
-  String _buildUnlockedConfigJson(String rawConfigUrl, {required bool useFragment}) {
+  String _buildConfigJson(String rawConfigUrl, {required bool useFragment}) {
     final V2RayURL parser = FlutterV2ray.parseFromURL(rawConfigUrl);
     final String rawJson = parser.getFullConfiguration();
 
+    if (!useFragment) {
+      return rawJson;
+    }
+
     try {
       final Map<String, dynamic> config = jsonDecode(rawJson);
-      config['dns'] = {
-        "servers": ["8.8.8.8", "1.1.1.1", "8.8.4.4"]
-      };
-
       if (config['outbounds'] is List && (config['outbounds'] as List).isNotEmpty) {
         final List<dynamic> outbounds = config['outbounds'] as List<dynamic>;
         final mainOutbound = outbounds[0];
 
-        if (mainOutbound is Map) {
-          mainOutbound['streamSettings'] ??= <String, dynamic>{};
+        if (mainOutbound is Map && mainOutbound['streamSettings'] is Map) {
           final stream = mainOutbound['streamSettings'] as Map;
+          final String security = (stream['security'] ?? '').toString().toLowerCase();
 
-          if (stream['tlsSettings'] is Map) {
-            stream['tlsSettings']['allowInsecure'] = true;
-          }
-
-          if (useFragment) {
+          // اعمال Fragment صرفاً روی کانفیگ‌های دارای TLS (بدون دستکاری Reality یا SS)
+          if (security == 'tls') {
             stream['sockopt'] = {
-              "tcpFastOpen": true,
               "dialerProxy": "fragment",
             };
 
@@ -450,13 +456,10 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
               },
               "streamSettings": {
                 "sockopt": {
-                  "tcpFastOpen": true,
                   "tcpNoDelay": true
                 }
               }
             });
-          } else {
-            stream['sockopt'] ??= {"tcpFastOpen": true};
           }
         }
       }
@@ -499,17 +502,17 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         _serverList = fetchedServers;
         _selectedServerIndex = 0;
         _isUpdatingServers = false;
-        _statusSubtext = "${fetchedServers.length} Fast Nodes Ready";
+        _statusSubtext = "${fetchedServers.length} Cloud Nodes Ready";
       });
 
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('auto_cf_servers_v9', fetchedServers);
+      await prefs.setStringList('auto_cf_servers_v10', fetchedServers);
 
       if (!silent && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             backgroundColor: const Color(0xFF00B4D8),
-            content: Text("⚡ Synced ${fetchedServers.length} cloud nodes via Edge CDN!"),
+            content: Text("⚡ Synced ${fetchedServers.length} cloud nodes!"),
           ),
         );
       }
@@ -557,7 +560,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
     setState(() {
       _isConnecting = true;
-      _statusSubtext = "Finding fastest node...";
+      _statusSubtext = "Testing fastest node...";
     });
 
     int workingIndex = _selectedServerIndex;
@@ -568,19 +571,19 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     for (int i = 0; i < maxChecks; i++) {
       final int candidateIndex = (_selectedServerIndex + i) % _serverList.length;
       setState(() {
-        _statusSubtext = "Testing Node #${candidateIndex + 1}...";
+        _statusSubtext = "Pinging Node #${candidateIndex + 1}...";
       });
 
       try {
-        final String candidateJson = _buildUnlockedConfigJson(
+        final String candidateJson = _buildConfigJson(
           _serverList[candidateIndex],
           useFragment: _fragmentEnabled,
         );
         final int delay = await _flutterV2ray
             .getServerDelay(config: candidateJson)
-            .timeout(const Duration(seconds: 3), onTimeout: () => -1);
+            .timeout(const Duration(seconds: 4), onTimeout: () => -1);
 
-        if (delay > 0 && delay < 1600) {
+        if (delay > 0 && delay < 2500) {
           workingIndex = candidateIndex;
           verifiedPing = delay;
           workingConfigJson = candidateJson;
@@ -590,7 +593,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     }
 
     if (workingConfigJson.isEmpty) {
-      workingConfigJson = _buildUnlockedConfigJson(
+      workingConfigJson = _buildConfigJson(
         _serverList[_selectedServerIndex],
         useFragment: _fragmentEnabled,
       );
@@ -609,17 +612,16 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         _isConnected = true;
         _isConnecting = false;
         _statusSubtext = verifiedPing > 0
-            ? "Node #${workingIndex + 1} • $verifiedPing ms${_fragmentEnabled ? ' (Fragment)' : ''}"
-            : "Node #${workingIndex + 1} Active${_fragmentEnabled ? ' (Fragment)' : ''}";
+            ? "Node #${workingIndex + 1} • $verifiedPing ms"
+            : "Node #${workingIndex + 1} (No Ping - Direct Try)";
       });
       _startCountdown();
       _fetchConnectedIpAndLocation();
     } catch (e) {
       setState(() {
         _isConnecting = false;
-        _statusSubtext = "Connection failed. Retrying...";
+        _statusSubtext = "Error: ${e.toString()}";
       });
-      await _syncServersFromGithub(silent: false);
     }
   }
 
@@ -814,6 +816,15 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     final minutes = ((totalSeconds % 3600) ~/ 60).toString().padLeft(2, '0');
     final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
     return "$hours:$minutes:$seconds";
+  }
+
+  String _formatSpeed(dynamic value) {
+    if (value is int) {
+      if (value < 1024) return "$value B/s";
+      if (value < 1024 * 1024) return "${(value / 1024).toStringAsFixed(1)} KB/s";
+      return "${(value / (1024 * 1024)).toStringAsFixed(2)} MB/s";
+    }
+    return value?.toString() ?? "0 B/s";
   }
 
   Widget _buildParallelNeonBars({required bool isLeft}) {
@@ -1095,8 +1106,11 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      _statusSubtext,
+                      _isConnected
+                          ? "$_statusSubtext  |  ↓ ${_formatSpeed(_v2rayStatus.downloadSpeed)}  ↑ ${_formatSpeed(_v2rayStatus.uploadSpeed)}"
+                          : _statusSubtext,
                       style: const TextStyle(fontSize: 11, color: Colors.white54),
+                      textAlign: TextAlign.center,
                     ),
                     const SizedBox(height: 8),
                     Container(
@@ -1329,7 +1343,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
             onTap: () => Navigator.pop(context),
           ),
           _buildDrawerItem(
-            icon: Icons.security_update_good_rounded,
+            icon: Icons.security_rounded,
             title: _fragmentEnabled ? "TLS Fragment: ON (Anti-DPI)" : "TLS Fragment: OFF",
             onTap: () {
               Navigator.pop(context);
@@ -1380,7 +1394,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
               Navigator.pop(context);
               _showInfoDialog(
                 "About Neon VPN",
-                "Version 2.3.0 (Anti-Censorship Edition)\n\nPowered by Xray-Core, TLS Fragmentation & Edge CDN Nodes for uninterrupted encrypted access.",
+                "Version 2.4.0\n\nPowered by Xray-Core, optional TLS Fragmentation & Edge CDN Nodes.",
               );
             },
           ),
