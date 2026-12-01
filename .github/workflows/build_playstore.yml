@@ -23,7 +23,7 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Recreate Android Structure, Convert Icon & Configure Signing
+      - name: Recreate Android Structure, Icon, Native Libs & Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
@@ -43,10 +43,10 @@ jobs:
 
           python3 - << 'EOF'
           import os
+          import re
           import shutil
           from PIL import Image
 
-          # تبدیل مستقیم عکس لوگو به PNG واقعی در تمام سایزهای استاندارد اندروید
           if os.path.exists("assets/logo.png"):
               shutil.rmtree("android/app/src/main/res/mipmap-anydpi-v26", ignore_errors=True)
               img = Image.open("assets/logo.png").convert("RGBA")
@@ -66,11 +66,17 @@ jobs:
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               content = f.read()
-          if "android.permission.INTERNET" not in content:
-              content = content.replace(
-                  "<application",
-                  '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <application android:usesCleartextTraffic="true"'
-              )
+
+          perms = (
+              '<uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
+              '    <application android:usesCleartextTraffic="true" android:extractNativeLibs="true"'
+          )
+          if "extractNativeLibs" not in content:
+              content = content.replace("<application", perms, 1)
+
           with open(manifest_path, "w") as f:
               f.write(content)
 
@@ -88,11 +94,15 @@ jobs:
               keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
           }
           android {
+              packagingOptions {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
           """
           g_content = g_content.replace("android {", signing_setup, 1)
 
-          release_signing_config = """
-              signingConfigs {
+          release_signing_config = """signingConfigs {
                   release {
                       keyAlias keystoreProperties['keyAlias']
                       keyPassword keystoreProperties['keyPassword']
@@ -102,9 +112,16 @@ jobs:
               }
               buildTypes {
                   release {
-                      signingConfig signingConfigs.release
-          """
-          g_content = g_content.replace("buildTypes {\n        release {", release_signing_config, 1)
+                      minifyEnabled false
+                      shrinkResources false
+                      signingConfig signingConfigs.release"""
+
+          g_content = re.sub(
+              r'buildTypes\s*\{\s*release\s*\{',
+              release_signing_config,
+              g_content,
+              count=1
+          )
           g_content = g_content.replace("signingConfig = signingConfigs.debug", "signingConfig = signingConfigs.release")
           g_content = g_content.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
 
