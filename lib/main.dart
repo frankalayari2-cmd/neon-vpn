@@ -163,7 +163,6 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
   final String adDirectLink = "https://asiafilm.org/4/052064ca4ffd0916d363a8d4ca962a64";
 
-  // دریافت مستقیم و تازه سرورها بدون کش طولانی و قدیمی jsDelivr
   final List<String> myGithubServerUrls = [
     "https://frankalayari2-cmd.github.io/neon-vpn/servers.txt",
     "https://raw.githubusercontent.com/frankalayari2-cmd/neon-vpn/main/servers.txt",
@@ -174,11 +173,17 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
   late final FlutterV2ray _flutterV2ray = FlutterV2ray(
     onStatusChanged: (status) {
-      if (mounted) {
-        setState(() {
-          _v2rayStatus = status;
-        });
-      }
+      if (!mounted) return;
+      setState(() {
+        _v2rayStatus = status;
+        if (status.state.toUpperCase() == "DISCONNECTED" && _isConnected && !_isConnecting) {
+          _isConnected = false;
+          _usageTimer?.cancel();
+          _connectedIp = "---.---.---.---";
+          _connectedLocation = "Location Hidden";
+          _statusSubtext = "Disconnected by core";
+        }
+      });
     },
   );
 
@@ -186,6 +191,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
   bool _isConnected = false;
   bool _isConnecting = false;
   bool _isUpdatingServers = false;
+  bool _isCustomNodeSelected = false;
   int _remainingSeconds = 1800;
   int _localHttpPort = 10809;
   Timer? _usageTimer;
@@ -279,6 +285,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     setState(() {
       _serverList = updatedList;
       _selectedServerIndex = 0;
+      _isCustomNodeSelected = true;
       _statusSubtext = "Added ${extracted.length} Custom Node(s) - Tap Connect";
     });
 
@@ -319,7 +326,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         client.badCertificateCallback = (X509Certificate cert, String host, int port) => true;
 
         final HttpClientRequest request = await client.getUrl(Uri.parse(apiUrl));
-        request.headers.set(HttpHeaders.userAgentHeader, "NeonVPN/2.6");
+        request.headers.set(HttpHeaders.userAgentHeader, "NeonVPN/2.7");
         final HttpClientResponse response = await request.close().timeout(const Duration(seconds: 8));
 
         if (response.statusCode == 200) {
@@ -418,7 +425,6 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     return validConfigs;
   }
 
-  // ساخت کانفیگ استاندارد و سبک (بدون دستکاری Fragment یا sockopt)
   String _buildConfigJson(String rawConfigUrl) {
     final V2RayURL parser = FlutterV2ray.parseFromURL(rawConfigUrl);
     final String rawJson = parser.getFullConfiguration();
@@ -426,7 +432,6 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     try {
       final Map<String, dynamic> config = Map<String, dynamic>.from(jsonDecode(rawJson));
 
-      // پیدا کردن یا افزودن پورت HTTP محلی برای استعلام IP داخل تونل
       final List<dynamic> inbounds = List<dynamic>.from(config['inbounds'] ?? []);
       int? detectedHttpPort;
       for (final item in inbounds) {
@@ -468,7 +473,10 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         if (rawConfigUrl.startsWith("vless://") || rawConfigUrl.startsWith("trojan://")) {
           final Uri? uri = Uri.tryParse(rawConfigUrl);
           if (uri != null) {
-            final Map<String, String> q = uri.queryParameters;
+            // تبدیل کلیدهای کوئری به حروف کوچک برای پشتیبانی از Host= بزرگ
+            final Map<String, String> q = {
+              for (final entry in uri.queryParameters.entries) entry.key.toLowerCase(): entry.value,
+            };
             final String security = (q['security'] ?? '').toLowerCase();
             final String netType = (q['type'] ?? 'tcp').toLowerCase();
             final String sni = (q['sni'] ?? q['peer'] ?? q['host'] ?? uri.host).trim();
@@ -480,7 +488,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
             final String path = (q['path'] ?? '/').trim();
             final String wsHost = (q['host'] ?? sni).trim();
             final String flow = (q['flow'] ?? '').trim();
-            final String serviceName = (q['serviceName'] ?? '').trim();
+            final String serviceName = (q['servicename'] ?? '').trim();
 
             if (rawConfigUrl.startsWith("vless://") &&
                 flow.isNotEmpty &&
@@ -576,6 +584,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
       setState(() {
         _serverList = fetchedServers;
         _selectedServerIndex = 0;
+        _isCustomNodeSelected = false;
         _isUpdatingServers = false;
         _statusSubtext = "${fetchedServers.length} Fresh Nodes Ready";
       });
@@ -601,7 +610,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     }
   }
 
-  Future<void> _toggleVpn() async {
+  Future<void> _toggleVpn({bool directOnly = false}) async {
     if (_isConnected) {
       await _flutterV2ray.stopV2Ray();
       _usageTimer?.cancel();
@@ -633,16 +642,23 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
       return;
     }
 
+    final bool shouldConnectDirect = directOnly || _isCustomNodeSelected;
+
     setState(() {
       _isConnecting = true;
-      _statusSubtext = "Finding working node...";
+      _statusSubtext = shouldConnectDirect
+          ? "Connecting to Node #${_selectedServerIndex + 1}..."
+          : "Finding working node...";
     });
 
     int workingIndex = _selectedServerIndex;
     int verifiedPing = 0;
     String workingConfigJson = "";
 
-    final int maxChecks = _serverList.length < 20 ? _serverList.length : 20;
+    final int maxChecks = shouldConnectDirect
+        ? 1
+        : (_serverList.length < 12 ? _serverList.length : 12);
+
     for (int i = 0; i < maxChecks; i++) {
       final int candidateIndex = (_selectedServerIndex + i) % _serverList.length;
       setState(() {
@@ -846,10 +862,11 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
                             onTap: () {
                               setState(() {
                                 _selectedServerIndex = index;
+                                _isCustomNodeSelected = false;
                                 _ping = 0;
                               });
                               Navigator.pop(context);
-                              _toggleVpn();
+                              _toggleVpn(directOnly: true);
                             },
                           );
                         },
@@ -1103,7 +1120,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
                           _buildParallelNeonBars(isLeft: true),
                           const SizedBox(width: 14),
                           GestureDetector(
-                            onTap: _isConnecting ? null : _toggleVpn,
+                            onTap: _isConnecting ? null : () => _toggleVpn(),
                             child: AnimatedContainer(
                               duration: const Duration(milliseconds: 350),
                               width: 148,
@@ -1455,7 +1472,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
               Navigator.pop(context);
               _showInfoDialog(
                 "About Neon VPN",
-                "Version 2.6.0 (Clean Core)\n\nPowered by Xray-Core with clean direct routing and automated node sync.",
+                "Version 2.7.0 (Clean Core)\n\nPowered by Xray-Core with clean direct routing and automated node sync.",
               );
             },
           ),
