@@ -52,15 +52,17 @@ jobs:
                   resized = img.resize((size, size), Image.LANCZOS)
                   resized.save(f"{target_dir}/ic_launcher.png", format="PNG")
 
-          # اصلاح AndroidManifest برای مجوزها و استخراج هسته باینری V2Ray
+          # اصلاح AndroidManifest برای مجوزهای اندروید ۱۴+، نام برنامه و استخراج هسته باینری V2Ray
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r") as f:
               content = f.read()
 
+          content = content.replace('android:label="neon_vpn"', 'android:label="Neon VPN"')
           perms = (
               '<uses-permission android:name="android.permission.INTERNET"/>\n'
               '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n'
               '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>\n'
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
               '    <application android:usesCleartextTraffic="true" android:extractNativeLibs="true"'
           )
