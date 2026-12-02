@@ -15,19 +15,29 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Fetch, Filter & Verify Working Servers
+      - name: Download Xray-Core for Real Proxy Verification
+        run: |
+          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
+          unzip -q -o xray.zip xray
+          chmod +x ./xray
+          ./xray version
+
+      - name: Fetch & End-to-End Verify Real Working Servers
         run: |
           python3 - << 'EOF'
           import base64
+          import json
           import os
           import re
           import socket
           import ssl
+          import subprocess
+          import tempfile
           import time
+          import urllib.parse
           import urllib.request
           from concurrent.futures import ThreadPoolExecutor
 
-          # ۱. منابع عمومی سرورهای VLESS و Trojan
           sources = [
               "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Splitted-By-Protocol/vless.txt",
               "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Splitted-By-Protocol/trojan.txt",
@@ -36,24 +46,19 @@ jobs:
               "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
           ]
 
-          # ۲. آی‌پی‌های تمیز کلودفلر (فقط برای دامنه‌های واقعی کلودفلر استفاده می‌شود)
           CLEAN_CF_IPS = [
               "104.16.132.229",
               "104.17.148.22",
               "104.18.2.161",
               "104.21.48.84",
               "162.159.135.42",
-              "162.159.136.234",
               "172.64.155.209",
               "172.67.182.120",
               "188.114.96.3",
-              "188.114.97.7",
           ]
 
-          # اگر سرور ورکر شخصی دارید می‌توانید اینجا در لیست اضافه کنید
           personal_cf_configs = []
 
-          # ۳. دریافت و استخراج کانفیگ‌ها از منابع
           raw_configs = []
           for url in sources:
               try:
@@ -76,7 +81,6 @@ jobs:
               except Exception:
                   continue
 
-          # ۴. فیلتر پروتکل‌های ناسازگار + تزریق امن آی‌پی تمیز فقط برای دامنه‌های کلودفلر
           candidates = []
           seen = set()
           ip_idx = 0
@@ -85,96 +89,207 @@ jobs:
               base_cfg = cfg.split("#")[0].strip()
               lower_cfg = base_cfg.lower()
 
-              # حذف پروتکل‌هایی که هسته فعلی اندروید پشتیبانی نمی‌کند
               if any(x in lower_cfg for x in ("type=xhttp", "type=splithttp", "type=httpupgrade", "type=kcp")):
                   continue
 
-              m = re.search(r"^([a-z0-9]+://[^@]+@)([^:/?#]+):(\d+)(\?.*)$", base_cfg)
-              if not m:
+              try:
+                  u = urllib.parse.urlparse(base_cfg)
+                  if not u.hostname or not u.port or not u.username:
+                      continue
+                  q = urllib.parse.parse_qs(u.query)
+              except Exception:
                   continue
 
-              prefix, host, port_str, query = m.group(1), m.group(2), m.group(3), m.group(4)
-              port = int(port_str)
+              host = u.hostname
+              port = u.port
+              sni = (q.get("sni", [""])[0] or q.get("host", [""])[0] or host).strip()
 
-              sni_match = re.search(r"[?&]sni=([^&#]+)", query)
-              host_match = re.search(r"[?&]host=([^&#]+)", query)
-              real_sni = (
-                  sni_match.group(1)
-                  if sni_match
-                  else (host_match.group(1) if host_match else host)
-              ).strip()
-
-              # تزریق آی‌پی تمیز فقط اگر دامنه واقعاً روی کلودفلر باشد
-              is_cf_domain = any(d in real_sni.lower() for d in (".workers.dev", ".pages.dev", "cloudflare"))
+              is_cf_domain = any(d in sni.lower() for d in (".workers.dev", ".pages.dev", "cloudflare"))
               if is_cf_domain and "type=ws" in lower_cfg and "security=tls" in lower_cfg and port == 443:
                   clean_ip = CLEAN_CF_IPS[ip_idx % len(CLEAN_CF_IPS)]
                   ip_idx += 1
-                  fixed_query = query
-                  if not sni_match:
-                      fixed_query += f"&sni={real_sni}"
-                  if not host_match:
-                      fixed_query += f"&host={real_sni}"
-                  rebuilt_cfg = f"{prefix}{clean_ip}:443{fixed_query}"
-                  if rebuilt_cfg not in seen:
-                      seen.add(rebuilt_cfg)
-                      candidates.append((rebuilt_cfg, clean_ip, 443, real_sni))
+                  fixed_query = u.query
+                  if "sni=" not in lower_cfg:
+                      fixed_query += f"&sni={sni}"
+                  if "host=" not in lower_cfg:
+                      fixed_query += f"&host={sni}"
+                  rebuilt = f"{u.scheme}://{u.username}@{clean_ip}:443?{fixed_query}"
+                  if rebuilt not in seen:
+                      seen.add(rebuilt)
+                      candidates.append((rebuilt, clean_ip, 443, sni))
                   continue
 
-              # حفظ دست‌نخورده سایر سرورهای سالم (مستقیم و Reality)
               if base_cfg not in seen:
                   seen.add(base_cfg)
-                  candidates.append((base_cfg, host, port, real_sni))
+                  candidates.append((base_cfg, host, port, sni))
 
-              if len(candidates) >= 200:
+              if len(candidates) >= 260:
                   break
 
-          # ۵. تست هم‌زمان اتصال و هندشیک SSL روی سرورها
-          def verify_server(item):
+          # مرحله اول: فیلتر سریع TCP/TLS
+          def quick_tcp_check(item):
               cfg, test_host, test_port, sni_host = item
               try:
-                  start = time.time()
-                  sock = socket.create_connection((test_host, test_port), timeout=2.5)
+                  sock = socket.create_connection((test_host, test_port), timeout=2.0)
                   ctx = ssl.create_default_context()
                   ctx.check_hostname = False
                   ctx.verify_mode = ssl.CERT_NONE
                   with ctx.wrap_socket(sock, server_hostname=sni_host):
-                      ping = int((time.time() - start) * 1000)
-                      if 10 < ping < 900:
-                          return (ping, cfg)
+                      return cfg
               except Exception:
                   return None
+
+          tcp_alive = []
+          with ThreadPoolExecutor(max_workers=40) as ex:
+              for res in ex.map(quick_tcp_check, candidates):
+                  if res:
+                      tcp_alive.append(res)
+
+          print(f"TCP/TLS alive: {len(tcp_alive)}")
+
+          def build_xray_config(cfg_url, local_port):
+              u = urllib.parse.urlparse(cfg_url)
+              q = urllib.parse.parse_qs(u.query)
+              user_id = urllib.parse.unquote(u.username or "")
+              host = u.hostname
+              port = u.port
+              net_type = (q.get("type", ["tcp"])[0] or "tcp").lower()
+              security = (q.get("security", ["tls"])[0] or "tls").lower()
+              sni = (q.get("sni", [""])[0] or q.get("peer", [""])[0] or q.get("host", [""])[0] or host).strip()
+              fp = (q.get("fp", ["chrome"])[0] or "chrome").strip()
+              pbk = (q.get("pbk", [""])[0] or "").strip()
+              sid = (q.get("sid", [""])[0] or "").strip()
+              spx = (q.get("spx", [""])[0] or "").strip()
+              alpn = (q.get("alpn", [""])[0] or "").strip()
+              path = (q.get("path", ["/"])[0] or "/").strip()
+              ws_host = (q.get("host", [""])[0] or sni).strip()
+              flow = (q.get("flow", [""])[0] or "").strip()
+              service_name = (q.get("serviceName", [""])[0] or "").strip()
+
+              stream = {"network": net_type, "security": security}
+
+              if security == "tls":
+                  tls_settings = {"serverName": sni, "allowInsecure": True, "fingerprint": fp}
+                  if alpn:
+                      tls_settings["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+                  stream["tlsSettings"] = tls_settings
+              elif security == "reality":
+                  if not pbk:
+                      return None
+                  stream["realitySettings"] = {
+                      "show": False,
+                      "fingerprint": fp,
+                      "serverName": sni,
+                      "publicKey": pbk,
+                      "shortId": sid,
+                      "spiderX": spx,
+                  }
+
+              if net_type == "ws":
+                  stream["wsSettings"] = {"path": path, "headers": {"Host": ws_host}}
+              elif net_type == "grpc":
+                  stream["grpcSettings"] = {"serviceName": service_name}
+
+              if u.scheme == "vless":
+                  user_obj = {
+                      "id": user_id,
+                      "encryption": (q.get("encryption", ["none"])[0] or "none"),
+                  }
+                  if flow:
+                      user_obj["flow"] = flow
+                  outbound = {
+                      "protocol": "vless",
+                      "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
+                      "streamSettings": stream,
+                  }
+              elif u.scheme == "trojan":
+                  outbound = {
+                      "protocol": "trojan",
+                      "settings": {"servers": [{"address": host, "port": port, "password": user_id}]},
+                      "streamSettings": stream,
+                  }
+              else:
+                  return None
+
+              return {
+                  "log": {"loglevel": "none"},
+                  "inbounds": [{"listen": "127.0.0.1", "port": local_port, "protocol": "http"}],
+                  "outbounds": [outbound],
+              }
+
+          # مرحله دوم: تست واقعی عبور ترافیک اینترنت از داخل Xray
+          def real_xray_test(args):
+              idx, cfg_url = args
+              local_port = 21000 + idx
+              xray_cfg = build_xray_config(cfg_url, local_port)
+              if not xray_cfg:
+                  return None
+
+              fd, cfg_path = tempfile.mkstemp(suffix=".json")
+              proc = None
+              try:
+                  with os.fdopen(fd, "w", encoding="utf-8") as f:
+                      json.dump(xray_cfg, f)
+
+                  proc = subprocess.Popen(
+                      ["./xray", "run", "-c", cfg_path],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  time.sleep(0.45)
+
+                  proxy_handler = urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{local_port}"})
+                  opener = urllib.request.build_opener(proxy_handler)
+                  start = time.time()
+                  with opener.open("http://cp.cloudflare.com/generate_204", timeout=4.0) as resp:
+                      if resp.status in (200, 204):
+                          ping = int((time.time() - start) * 1000)
+                          return (ping, cfg_url)
+              except Exception:
+                  return None
+              finally:
+                  if proc:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=1.5)
+                      except Exception:
+                          proc.kill()
+                  if os.path.exists(cfg_path):
+                      os.remove(cfg_path)
               return None
 
-          verified = []
-          with ThreadPoolExecutor(max_workers=35) as executor:
-              for res in executor.map(verify_server, candidates):
+          real_verified = []
+          with ThreadPoolExecutor(max_workers=10) as ex:
+              for res in ex.map(real_xray_test, list(enumerate(tcp_alive[:80]))):
                   if res:
-                      verified.append(res)
+                      real_verified.append(res)
 
-          verified.sort(key=lambda x: x[0])
+          real_verified.sort(key=lambda x: x[0])
+          print(f"Real Xray verified working servers: {len(real_verified)}")
+
           final_lines = []
-
           for idx, p_cfg in enumerate(personal_cf_configs[:5]):
               final_lines.append(f"{p_cfg}#CF-VIP-{idx+1}")
 
-          for idx, (ping, cfg) in enumerate(verified[:35]):
-              final_lines.append(f"{cfg}#Neon-Auto-{idx+1}")
+          for idx, (ping, cfg) in enumerate(real_verified[:35]):
+              final_lines.append(f"{cfg}#Neon-Verified-{idx+1}")
 
           if final_lines:
               with open("servers.txt", "w", encoding="utf-8") as f:
                   f.write("\n".join(final_lines) + "\n")
-              print(f"Saved {len(final_lines)} verified servers to servers.txt")
+              print(f"Saved {len(final_lines)} truly working servers to servers.txt")
           else:
               print("No verified servers found in this run; keeping existing servers.txt")
           EOF
 
       - name: Commit and Push Updated Servers
         run: |
+          rm -f xray xray.zip
           git config --local user.name "github-actions[bot]"
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           if [ -n "$(git status --porcelain servers.txt)" ]; then
             git add servers.txt
-            git commit -m "chore: update verified servers"
+            git commit -m "chore: update real xray-verified servers"
             git push
           else
             echo "No changes to servers.txt"
