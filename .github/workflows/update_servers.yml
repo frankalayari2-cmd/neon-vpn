@@ -28,7 +28,6 @@ jobs:
           import base64
           import json
           import os
-          import re
           import socket
           import ssl
           import subprocess
@@ -83,6 +82,7 @@ jobs:
 
           candidates = []
           seen = set()
+          sni_count = {}
           ip_idx = 0
 
           for cfg in raw_configs:
@@ -96,13 +96,19 @@ jobs:
                   u = urllib.parse.urlparse(base_cfg)
                   if not u.hostname or not u.port or not u.username:
                       continue
-                  q = urllib.parse.parse_qs(u.query)
+                  q = {k.lower(): v for k, v in urllib.parse.parse_qs(u.query).items()}
               except Exception:
                   continue
 
               host = u.hostname
               port = u.port
               sni = (q.get("sni", [""])[0] or q.get("host", [""])[0] or host).strip()
+              path = (q.get("path", ["/"])[0] or "/").strip()
+
+              # جلوگیری از پر شدن لیست با یک دامنه تکراری (حداکثر ۲ سرور از هر دامنه)
+              sni_key = f"{sni.lower()}|{path}"
+              if sni_count.get(sni_key, 0) >= 2:
+                  continue
 
               is_cf_domain = any(d in sni.lower() for d in (".workers.dev", ".pages.dev", "cloudflare"))
               if is_cf_domain and "type=ws" in lower_cfg and "security=tls" in lower_cfg and port == 443:
@@ -116,17 +122,18 @@ jobs:
                   rebuilt = f"{u.scheme}://{u.username}@{clean_ip}:443?{fixed_query}"
                   if rebuilt not in seen:
                       seen.add(rebuilt)
+                      sni_count[sni_key] = sni_count.get(sni_key, 0) + 1
                       candidates.append((rebuilt, clean_ip, 443, sni))
                   continue
 
               if base_cfg not in seen:
                   seen.add(base_cfg)
+                  sni_count[sni_key] = sni_count.get(sni_key, 0) + 1
                   candidates.append((base_cfg, host, port, sni))
 
               if len(candidates) >= 260:
                   break
 
-          # مرحله اول: فیلتر سریع TCP/TLS
           def quick_tcp_check(item):
               cfg, test_host, test_port, sni_host = item
               try:
@@ -149,7 +156,7 @@ jobs:
 
           def build_xray_config(cfg_url, local_port):
               u = urllib.parse.urlparse(cfg_url)
-              q = urllib.parse.parse_qs(u.query)
+              q = {k.lower(): v for k, v in urllib.parse.parse_qs(u.query).items()}
               user_id = urllib.parse.unquote(u.username or "")
               host = u.hostname
               port = u.port
@@ -164,7 +171,7 @@ jobs:
               path = (q.get("path", ["/"])[0] or "/").strip()
               ws_host = (q.get("host", [""])[0] or sni).strip()
               flow = (q.get("flow", [""])[0] or "").strip()
-              service_name = (q.get("serviceName", [""])[0] or "").strip()
+              service_name = (q.get("servicename", [""])[0] or "").strip()
 
               stream = {"network": net_type, "security": security}
 
@@ -217,7 +224,6 @@ jobs:
                   "outbounds": [outbound],
               }
 
-          # مرحله دوم: تست واقعی عبور ترافیک اینترنت از داخل Xray
           def real_xray_test(args):
               idx, cfg_url = args
               local_port = 21000 + idx
