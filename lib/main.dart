@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_v2ray/flutter_v2ray.dart';
@@ -162,11 +163,11 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
   final String adDirectLink = "https://asiafilm.org/4/052064ca4ffd0916d363a8d4ca962a64";
 
+  // اولویت اول با GitHub Pages CDN (تازه‌سازی سریع + بدون ریسک بن شدن Raw)
   final List<String> myGithubServerUrls = [
+    "https://frankalayari2-cmd.github.io/neon-vpn/servers.txt",
     "https://gcore.jsdelivr.net/gh/frankalayari2-cmd/neon-vpn@main/servers.txt",
     "https://fastly.jsdelivr.net/gh/frankalayari2-cmd/neon-vpn@main/servers.txt",
-    "https://cdn.jsdelivr.net/gh/frankalayari2-cmd/neon-vpn@main/servers.txt",
-    "https://frankalayari2-cmd.github.io/neon-vpn/servers.txt",
     "https://raw.githubusercontent.com/frankalayari2-cmd/neon-vpn/main/servers.txt",
   ];
 
@@ -236,7 +237,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     setState(() {
       _remainingSeconds = prefs.getInt('remaining_seconds_v3') ?? 1800;
       _fragmentEnabled = prefs.getBool('fragment_enabled_v2') ?? false;
-      final savedAll = prefs.getStringList('auto_cf_servers_v10');
+      final savedAll = prefs.getStringList('auto_cf_servers_v11');
       if (savedAll != null && savedAll.isNotEmpty) {
         _serverList = savedAll;
       }
@@ -291,7 +292,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             backgroundColor: Colors.redAccent,
-            content: Text("⚠️ No valid VLESS/VMess/Trojan/SS config found in clipboard."),
+            content: Text("⚠️ Unsupported or invalid config (needs VLESS/VMess/Trojan/SS)."),
           ),
         );
       }
@@ -302,31 +303,32 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     setState(() {
       _serverList = updatedList;
       _selectedServerIndex = 0;
-      _statusSubtext = "Added ${extracted.length} Node(s) - Tap Connect";
+      _statusSubtext = "Added ${extracted.length} Custom Node(s) - Tap Connect";
     });
 
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList('auto_cf_servers_v10', updatedList);
+    await prefs.setStringList('auto_cf_servers_v11', updatedList);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: const Color(0xFF00B4D8),
-          content: Text("✅ Imported ${extracted.length} node(s) from clipboard!"),
+          content: Text("✅ Imported ${extracted.length} node(s)! Tap LET'S GO to connect."),
         ),
       );
     }
   }
 
+  // استعلام IP واقعی از داخل پروکسی تونل Xray (127.0.0.1:10809) تا آی‌پی سیم‌کارت نشان ندهد
   Future<void> _fetchConnectedIpAndLocation() async {
     if (!_isConnected) return;
     setState(() {
       _isFetchingIpInfo = true;
-      _connectedIp = "Detecting IP...";
-      _connectedLocation = "Locating Server...";
+      _connectedIp = "Checking Tunnel...";
+      _connectedLocation = "Verifying Route...";
     });
 
-    await Future.delayed(const Duration(milliseconds: 1500));
+    await Future.delayed(const Duration(milliseconds: 1600));
 
     final List<String> geoApis = [
       "https://ipwho.is/",
@@ -334,10 +336,20 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     ];
 
     for (final apiUrl in geoApis) {
+      HttpClient? client;
       try {
-        final response = await http.get(Uri.parse(apiUrl)).timeout(const Duration(seconds: 6));
+        client = HttpClient();
+        client.connectionTimeout = const Duration(seconds: 7);
+        client.findProxy = (uri) => "PROXY 127.0.0.1:10809";
+        client.badCertificateCallback = (X509Certificate cert, String host, int port) => true;
+
+        final HttpClientRequest request = await client.getUrl(Uri.parse(apiUrl));
+        request.headers.set(HttpHeaders.userAgentHeader, "NeonVPN/2.5");
+        final HttpClientResponse response = await request.close().timeout(const Duration(seconds: 7));
+
         if (response.statusCode == 200) {
-          final Map<String, dynamic> data = jsonDecode(response.body);
+          final String body = await response.transform(utf8.decoder).join();
+          final Map<String, dynamic> data = jsonDecode(body);
           final String ip = (data['ip'] ?? "").toString();
           final String country = (data['country'] ?? data['country_name'] ?? "").toString();
           final String city = (data['city'] ?? "").toString();
@@ -350,17 +362,20 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
               _connectedLocation = city.isNotEmpty ? "$flag $country, $city" : "$flag $country";
               _isFetchingIpInfo = false;
             });
+            client.close(force: true);
             return;
           }
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        client?.close(force: true);
+      }
     }
 
     if (mounted && _isConnected) {
-      final String fallbackHost = _extractHostFromConfig(_serverList[_selectedServerIndex]);
       setState(() {
-        _connectedIp = fallbackHost;
-        _connectedLocation = "🌐 Encrypted Cloud Node";
+        _connectedIp = "No Traffic";
+        _connectedLocation = "⚠️ Node Blocked - Switch Node";
         _isFetchingIpInfo = false;
       });
     }
@@ -374,6 +389,8 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         final Map<String, dynamic> obj = jsonDecode(decoded);
         return (obj['add'] ?? "VMess Node").toString();
       }
+      final uri = Uri.tryParse(configUrl);
+      if (uri != null && uri.host.isNotEmpty) return uri.host;
       final afterAt = configUrl.split('@').last;
       return afterAt.split(':').first;
     } catch (_) {
@@ -401,12 +418,17 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     final List<String> validConfigs = [];
 
     for (final line in lines) {
+      final lower = line.toLowerCase();
+      // حذف پروتکل‌های ناسازگار با هسته فعلی اندروید
+      if (lower.contains("type=xhttp") || lower.contains("type=splithttp") || lower.contains("type=httpupgrade")) {
+        continue;
+      }
+
       if (line.startsWith("vless://") ||
           line.startsWith("trojan://") ||
           line.startsWith("vmess://") ||
           line.startsWith("ss://")) {
         try {
-          // دستکاری نکردن لینک‌های vmess برای جلوگیری از خراب شدن Base64
           final String candidate = line.startsWith("vmess://")
               ? line.split('#').first.trim()
               : "${line.split('#').first.trim()}#Node-${validConfigs.length + 1}";
@@ -419,50 +441,146 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     return validConfigs;
   }
 
+  // ترمیم خودکار JSON کانفیگ برای رفع باگ‌های پارسر flutter_v2ray (Reality / WS / TLS / HTTP Proxy)
   String _buildConfigJson(String rawConfigUrl, {required bool useFragment}) {
     final V2RayURL parser = FlutterV2ray.parseFromURL(rawConfigUrl);
     final String rawJson = parser.getFullConfiguration();
 
-    if (!useFragment) {
-      return rawJson;
-    }
-
     try {
-      final Map<String, dynamic> config = jsonDecode(rawJson);
+      final Map<String, dynamic> config = Map<String, dynamic>.from(jsonDecode(rawJson));
+
+      // ۱. تضمین وجود پروکسی HTTP روی پورت 10809 برای تست واقعی IP داخل تونل
+      final List<dynamic> inbounds = List<dynamic>.from(config['inbounds'] ?? []);
+      final bool hasHttpInbound = inbounds.any((e) => e is Map && e['protocol'] == 'http' && e['port'] == 10809);
+      if (!hasHttpInbound) {
+        inbounds.add({
+          "tag": "http",
+          "port": 10809,
+          "listen": "127.0.0.1",
+          "protocol": "http",
+          "sniffing": {
+            "enabled": true,
+            "destOverride": ["http", "tls"]
+          },
+          "settings": {
+            "auth": "noauth",
+            "udp": true
+          }
+        });
+      }
+      config['inbounds'] = inbounds;
+
+      // ۲. تنظیم DNS استاندارد داخل تونل
+      config['dns'] = {
+        "servers": ["1.1.1.1", "8.8.8.8"]
+      };
+
+      // ۳. ترمیم تنظیمات Outbound اصلی از روی پارامترهای واقعی لینک
       if (config['outbounds'] is List && (config['outbounds'] as List).isNotEmpty) {
-        final List<dynamic> outbounds = config['outbounds'] as List<dynamic>;
-        final mainOutbound = outbounds[0];
+        final List<dynamic> outbounds = List<dynamic>.from(config['outbounds']);
+        final Map<String, dynamic> mainOutbound = Map<String, dynamic>.from(outbounds[0]);
+        final Map<String, dynamic> stream = Map<String, dynamic>.from(mainOutbound['streamSettings'] ?? {});
 
-        if (mainOutbound is Map && mainOutbound['streamSettings'] is Map) {
-          final stream = mainOutbound['streamSettings'] as Map;
-          final String security = (stream['security'] ?? '').toString().toLowerCase();
+        if (rawConfigUrl.startsWith("vless://") || rawConfigUrl.startsWith("trojan://")) {
+          final Uri? uri = Uri.tryParse(rawConfigUrl);
+          if (uri != null) {
+            final Map<String, String> q = uri.queryParameters;
+            final String security = (q['security'] ?? '').toLowerCase();
+            final String netType = (q['type'] ?? 'tcp').toLowerCase();
+            final String sni = (q['sni'] ?? q['peer'] ?? q['host'] ?? uri.host).trim();
+            final String fp = (q['fp'] ?? 'chrome').trim();
+            final String pbk = (q['pbk'] ?? '').trim();
+            final String sid = (q['sid'] ?? '').trim();
+            final String spx = (q['spx'] ?? '').trim();
+            final String alpn = (q['alpn'] ?? '').trim();
+            final String path = (q['path'] ?? '/').trim();
+            final String wsHost = (q['host'] ?? sni).trim();
+            final String flow = (q['flow'] ?? '').trim();
+            final String serviceName = (q['serviceName'] ?? '').trim();
 
-          // اعمال Fragment صرفاً روی کانفیگ‌های دارای TLS (بدون دستکاری Reality یا SS)
-          if (security == 'tls') {
-            stream['sockopt'] = {
-              "dialerProxy": "fragment",
-            };
+            if (rawConfigUrl.startsWith("vless://") &&
+                flow.isNotEmpty &&
+                mainOutbound['settings'] is Map &&
+                mainOutbound['settings']['vnext'] is List) {
+              try {
+                mainOutbound['settings']['vnext'][0]['users'][0]['flow'] = flow;
+              } catch (_) {}
+            }
 
-            outbounds.add({
-              "tag": "fragment",
-              "protocol": "freedom",
-              "settings": {
-                "domainStrategy": "AsIs",
-                "fragment": {
-                  "packets": "tlshello",
-                  "length": "10-20",
-                  "interval": "10-20"
-                }
-              },
-              "streamSettings": {
-                "sockopt": {
-                  "tcpNoDelay": true
-                }
-              }
-            });
+            if (security == 'tls') {
+              stream['security'] = 'tls';
+              stream['tlsSettings'] = {
+                "serverName": sni,
+                "allowInsecure": true,
+                "fingerprint": fp.isNotEmpty ? fp : "chrome",
+                if (alpn.isNotEmpty) "alpn": alpn.split(','),
+              };
+            } else if (security == 'reality' && pbk.isNotEmpty) {
+              stream['security'] = 'reality';
+              stream.remove('tlsSettings');
+              stream['realitySettings'] = {
+                "show": false,
+                "fingerprint": fp.isNotEmpty ? fp : "chrome",
+                "serverName": sni,
+                "publicKey": pbk,
+                "shortId": sid,
+                "spiderX": spx,
+              };
+            }
+
+            if (netType == 'ws') {
+              stream['network'] = 'ws';
+              stream['wsSettings'] = {
+                "path": path.isEmpty ? "/" : path,
+                "headers": {
+                  "Host": wsHost,
+                },
+              };
+            } else if (netType == 'grpc' && serviceName.isNotEmpty) {
+              stream['network'] = 'grpc';
+              stream['grpcSettings'] = {
+                "serviceName": serviceName,
+              };
+            }
+          }
+        } else {
+          // برای VMess و بقیه: فعال‌سازی allowInsecure روی TLS
+          if (stream['tlsSettings'] is Map) {
+            final tls = Map<String, dynamic>.from(stream['tlsSettings']);
+            tls['allowInsecure'] = true;
+            stream['tlsSettings'] = tls;
           }
         }
+
+        // اعمال Fragment صرفاً اگر کاربر فعال کرده باشد و پروتکل TLS باشد
+        if (useFragment && (stream['security'] ?? '').toString().toLowerCase() == 'tls') {
+          stream['sockopt'] = {
+            "dialerProxy": "fragment",
+          };
+          outbounds.add({
+            "tag": "fragment",
+            "protocol": "freedom",
+            "settings": {
+              "domainStrategy": "AsIs",
+              "fragment": {
+                "packets": "tlshello",
+                "length": "10-20",
+                "interval": "10-20"
+              }
+            },
+            "streamSettings": {
+              "sockopt": {
+                "tcpNoDelay": true
+              }
+            }
+          });
+        }
+
+        mainOutbound['streamSettings'] = stream;
+        outbounds[0] = mainOutbound;
+        config['outbounds'] = outbounds;
       }
+
       return jsonEncode(config);
     } catch (_) {
       return rawJson;
@@ -473,24 +591,25 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
     if (_isUpdatingServers) return;
     setState(() {
       _isUpdatingServers = true;
-      _statusSubtext = "Syncing cloud nodes...";
+      _statusSubtext = "Syncing fresh cloud nodes...";
     });
 
-    final int halfHourBucket = DateTime.now().millisecondsSinceEpoch ~/ (1000 * 60 * 30);
+    // کش ۱۵ دقیقه‌ای برای جلوگیری از فشار روی گیت‌هاب و هم‌زمان دریافت لیست تازه
+    final int cacheBucket = DateTime.now().millisecondsSinceEpoch ~/ (1000 * 60 * 15);
     List<String> fetchedServers = [];
 
     for (final baseUrl in myGithubServerUrls) {
       try {
         final response = await http.get(
-          Uri.parse("$baseUrl?v=$halfHourBucket"),
-        ).timeout(const Duration(seconds: 6));
+          Uri.parse("$baseUrl?v=$cacheBucket"),
+        ).timeout(const Duration(seconds: 7));
 
         if (response.statusCode == 200 && response.body.trim().isNotEmpty) {
           final extracted = _extractAndCleanConfigs(response.body);
-          if (extracted.length > fetchedServers.length) {
+          if (extracted.isNotEmpty) {
             fetchedServers = extracted;
+            break;
           }
-          if (fetchedServers.length >= 10) break;
         }
       } catch (_) {
         continue;
@@ -502,17 +621,17 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         _serverList = fetchedServers;
         _selectedServerIndex = 0;
         _isUpdatingServers = false;
-        _statusSubtext = "${fetchedServers.length} Cloud Nodes Ready";
+        _statusSubtext = "${fetchedServers.length} Fresh Nodes Ready";
       });
 
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('auto_cf_servers_v10', fetchedServers);
+      await prefs.setStringList('auto_cf_servers_v11', fetchedServers);
 
       if (!silent && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             backgroundColor: const Color(0xFF00B4D8),
-            content: Text("⚡ Synced ${fetchedServers.length} cloud nodes!"),
+            content: Text("⚡ Synced ${fetchedServers.length} fresh nodes!"),
           ),
         );
       }
@@ -521,7 +640,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         _isUpdatingServers = false;
         _statusSubtext = _serverList.isNotEmpty
             ? "${_serverList.length} Offline Cached Nodes Ready"
-            : "Tap sync or paste emergency node";
+            : "Tap sync or paste a node";
       });
     }
   }
@@ -560,18 +679,18 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
 
     setState(() {
       _isConnecting = true;
-      _statusSubtext = "Testing fastest node...";
+      _statusSubtext = "Finding working node...";
     });
 
     int workingIndex = _selectedServerIndex;
     int verifiedPing = 0;
     String workingConfigJson = "";
 
-    final int maxChecks = _serverList.length < 10 ? _serverList.length : 10;
+    final int maxChecks = _serverList.length < 15 ? _serverList.length : 15;
     for (int i = 0; i < maxChecks; i++) {
       final int candidateIndex = (_selectedServerIndex + i) % _serverList.length;
       setState(() {
-        _statusSubtext = "Pinging Node #${candidateIndex + 1}...";
+        _statusSubtext = "Testing Node #${candidateIndex + 1}...";
       });
 
       try {
@@ -583,7 +702,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
             .getServerDelay(config: candidateJson)
             .timeout(const Duration(seconds: 4), onTimeout: () => -1);
 
-        if (delay > 0 && delay < 2500) {
+        if (delay > 0 && delay < 3000) {
           workingIndex = candidateIndex;
           verifiedPing = delay;
           workingConfigJson = candidateJson;
@@ -613,7 +732,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
         _isConnecting = false;
         _statusSubtext = verifiedPing > 0
             ? "Node #${workingIndex + 1} • $verifiedPing ms"
-            : "Node #${workingIndex + 1} (No Ping - Direct Try)";
+            : "Node #${workingIndex + 1} (Direct Try)";
       });
       _startCountdown();
       _fetchConnectedIpAndLocation();
@@ -1394,7 +1513,7 @@ class _VpnHomeScreenState extends State<VpnHomeScreen> {
               Navigator.pop(context);
               _showInfoDialog(
                 "About Neon VPN",
-                "Version 2.4.0\n\nPowered by Xray-Core, optional TLS Fragmentation & Edge CDN Nodes.",
+                "Version 2.5.0\n\nPowered by Xray-Core, Reality/WS Auto-Patcher & Edge CDN Nodes.",
               );
             },
           ),
